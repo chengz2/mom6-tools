@@ -18,6 +18,7 @@ from mom6_tools.jobqueue import add_jobqueue_args, get_cluster, release_workers
 from collections import OrderedDict
 import yaml, os, intake, nc_time_axis, warnings
 import dask
+import gsw
 
 try: import argparse
 except: raise Exception('This version of python is not new enough. python 2.7 or newer is required.')
@@ -27,8 +28,11 @@ def options():
                       observations, or versus the model's own mean over reference years (--obs self).''')
   parser.add_argument('diag_config_yml_path', type=str, help='''Full path to the yaml file  \
     with metadata for the experiment to be processed.''')
-  parser.add_argument('var', type=str, help='''Name of variable to be processed.  \
-    Currently, only thetao or so are supported.''')
+  parser.add_argument('var', type=str, choices=['thetao', 'so', 'sigma2'],
+                      help='''Name of variable to be processed: thetao, so or sigma2. sigma2 \
+                              (TEOS-10 potential density referenced to 2000 dbar) is computed \
+                              with gsw from thetao and so; for annual means, from the annual-mean \
+                              thetao and so.''')
   parser.add_argument('--drift', action='store_true',
                       help='''Compute drift. Default is False''')
   parser.add_argument('--rms', action='store_true',
@@ -58,6 +62,52 @@ def options():
   add_jobqueue_args(parser)
   cmdLineArgs = parser.parse_args()
   return cmdLineArgs
+
+def sigma2(thetao, so, lon, lat):
+  '''
+  TEOS-10 sigma2 from potential temperature and practical salinity.
+
+  Parameters
+  ----------
+  thetao, so : xarray.DataArray
+    Potential temperature (degC) and practical salinity (psu), with dims that
+    include z_l (depth in m, positive down), yh and xh. Other dims (e.g. time)
+    are kept. Dask-backed inputs stay lazy.
+  lon, lat : xarray.DataArray
+    2D (yh, xh) longitude and latitude, with the same yh/xh coordinates as thetao.
+
+  Returns
+  -------
+  xarray.DataArray
+    sigma2 (kg m-3 minus 1000), with the dims of thetao.
+  '''
+  def ufunc(f, *a):
+    return xr.apply_ufunc(f, *a, dask='parallelized', output_dtypes=[np.float64])
+  p = ufunc(gsw.p_from_z, -thetao.z_l, lat)
+  SA = ufunc(gsw.SA_from_SP, so, p, lon, lat)
+  CT = ufunc(gsw.CT_from_pt, SA, thetao)
+  out = ufunc(gsw.sigma2, SA, CT).transpose(*thetao.dims)
+  out.attrs = {'long_name': 'potential density referenced to 2000 dbar minus 1000 (TEOS-10)',
+               'units': 'kg m-3'}
+  return out.rename('sigma2')
+
+def get_var(ds, var, lon, lat, monthly=False):
+  '''
+  Time series of var from model output ds: monthly (as in ds) or annual means
+  weighted by days in each month. For var = 'sigma2', it is computed from thetao and
+  so (annual: from the annual-mean thetao and so).
+  '''
+  if var != 'sigma2':
+    return ds[var] if monthly else weighted_temporal_mean(ds, var)
+  if monthly:
+    T, S = ds.thetao, ds.so
+  else:
+    T, S = weighted_temporal_mean(ds, 'thetao'), weighted_temporal_mean(ds, 'so')
+  return sigma2(T, S, lon, lat)
+
+def required_vars(var):
+  '''Variables to read from the model output (or obs) to get var.'''
+  return ['thetao', 'so'] if var == 'sigma2' else [var]
 
 def HorizontalMeanRmse_da(var, dims=('yh', 'xh'), weights=None, basins=None, debug=False):
   """
@@ -600,7 +650,9 @@ def main(stream=False):
     obs = None
   else:
     catalog = intake.open_catalog(dcase.oce_cat)
-    obs = catalog[args.obs].to_dask()[args.var]
+    # Dataset with the variables needed (thetao and so for sigma2, which is computed
+    # after the obs grid is matched to the model's)
+    obs = catalog[args.obs].to_dask()[required_vars(args.var)]
 
   # diff_rms
   horizontal_mean_diff_rms(grd, dcase, basins, args, obs,
@@ -611,7 +663,7 @@ def main(stream=False):
   return
 
 
-def self_reference(args, var, parallel=False):
+def self_reference(args, var, lon, lat, parallel=False):
   '''
   Build the reference field for obs = 'self': the time mean of the annual means
   of model years args.ref_year_start to args.ref_year_end (inclusive), independent
@@ -624,7 +676,9 @@ def self_reference(args, var, parallel=False):
     Object with command line options (uses args.z, args.ref_year_start and
     args.ref_year_end).
   var : str
-    Name of the variable to average.
+    Name of the variable to average ('sigma2' is computed from thetao and so).
+  lon, lat : xarray.DataArray
+    2D (yh, xh) longitude and latitude, used for sigma2.
   parallel : bool, optional
     Passed to xr.open_mfdataset.
 
@@ -662,7 +716,7 @@ def self_reference(args, var, parallel=False):
   if ds.sizes['time'] == 0:
     raise ValueError(not_applicable)
 
-  annual = weighted_temporal_mean(ds, var)
+  annual = get_var(ds, var, lon, lat, monthly=False)
   nfound = annual.sizes['time']
   if nfound < nyrs:
     warnings.warn(f"obs is 'self' but only {nfound} of the {nyrs} years between {start_date} "
@@ -702,8 +756,8 @@ def horizontal_mean_diff_rms(grd, dcase, basins, args, obs, jobqueue_config=None
   args : object
     Object with command line options.
 
-  obs : DataArray or None
-    Observed field to compare against. If None, the reference is built from the
+  obs : Dataset or None
+    Observations to compare against, with the variables in required_vars(args.var). If None, the reference is built from the
     model itself with self_reference (years args.ref_year_start to args.ref_year_end).
 
   Returns
@@ -722,11 +776,6 @@ def horizontal_mean_diff_rms(grd, dcase, basins, args, obs, jobqueue_config=None
   parallel, cluster, client = get_cluster(args.number_of_workers, args=args,
                                           config=jobqueue_config)
 
-  def preprocess(ds, var):
-    if var not in ds:
-        ds[var] = xr.zeros_like(ds.h)
-    return ds
-
   # read dataset
   startTime = datetime.now()
   print('Reading dataset...')
@@ -736,32 +785,32 @@ def horizontal_mean_diff_rms(grd, dcase, basins, args, obs, jobqueue_config=None
                           data_vars='minimal', compat='override', coords='minimal',
                           chunks={'time': 12})
 
-  if (var not in ds1):
-    raise ValueError("The variable requested is not available in the history files of this simulation. \
-                     Only thetao and so are available at this time.")
-  ds = preprocess(ds1, var)
+  missing = [v for v in required_vars(var) if v not in ds1]
+  if missing:
+    raise ValueError("{} not available in the history files of this simulation (needed for {}). \
+                     Only thetao, so and sigma2 are supported at this time.".format(missing, var))
+  ds = ds1
 
   print(f'Selecting data between {args.ts_start_date} and {args.ts_end_date}...')
   ds = ds.sel(time=slice(args.ts_start_date, args.ts_end_date))
-
-  units = ds[var].units
 
   if args.debug:
     print(ds)
 
   print('Time elasped: ', datetime.now() - startTime)
 
-  if args.monthly:
-    # Keep the native (monthly) time series
-    model = ds[var]
-  else:
-    # Compute annual mean time series
-    model = weighted_temporal_mean(ds,var)
+  # 2D lon/lat on the model's yh/xh coordinates (for sigma2)
+  lon = xr.DataArray(grd.geolon.values, dims=('yh', 'xh'), coords={'yh': ds.yh, 'xh': ds.xh})
+  lat = xr.DataArray(grd.geolat.values, dims=('yh', 'xh'), coords={'yh': ds.yh, 'xh': ds.xh})
+
+  # monthly (native) or annual-mean time series
+  model = get_var(ds, var, lon, lat, monthly=args.monthly)
+  units = model.attrs['units'] if var == 'sigma2' else ds[var].units
 
   if obs is None:
     # Self-reference: mean of model years ref_year_start to ref_year_end, read independently
     # of the TS window. Same files as the model, so the grids already match.
-    obs = self_reference(args, var, parallel=parallel)
+    obs = self_reference(args, var, lon, lat, parallel=parallel)
     ref_years = obs.attrs['reference_years']
     ref_label = f'model yrs {ref_years}'                    # used in plot titles
     ref_attr = f'self (model mean, years {ref_years})'     # 'obs' attribute in netCDF files
@@ -775,6 +824,10 @@ def horizontal_mean_diff_rms(grd, dcase, basins, args, obs, jobqueue_config=None
     # rounding errors, so xarray's value-based alignment would silently drop levels.
     check_vertical_levels(obs.z_l, model.z_l)
     obs['z_l'] = model.z_l
+    if var == 'sigma2':
+      obs = sigma2(obs.thetao, obs.so, lon, lat)
+    else:
+      obs = obs[var]
 
   # compute difference
   diff = model - obs
@@ -836,6 +889,8 @@ def horizontal_mean_diff_rms(grd, dcase, basins, args, obs, jobqueue_config=None
     if args.drift:
       if var == 'thetao':
         clim_diff = (-3,3)
+      elif var == 'sigma2':
+        clim_diff = (-0.5,0.5)
       else:
         clim_diff = (-1.5,1.5)
 
@@ -858,6 +913,8 @@ def horizontal_mean_diff_rms(grd, dcase, basins, args, obs, jobqueue_config=None
     if args.rms:
       if var == 'thetao':
         clim_rms = (0,6)
+      elif var == 'sigma2':
+        clim_rms = (0,1)
       else:
         clim_rms = (0,3)
 
